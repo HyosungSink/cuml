@@ -60,7 +60,8 @@ CUML_KERNEL void sparse_apply_kernel(
 
       if (vertex_id < n_vertices) {
         // Apply update for this vertex
-        int base = vertex_id * n_components;
+        const std::size_t base =
+          static_cast<std::size_t>(vertex_id) * static_cast<std::size_t>(n_components);
         for (int d = 0; d < n_components; d++) {
           embedding[base + d] += buffer[base + d];
           buffer[base + d] = T(0.0);
@@ -140,9 +141,7 @@ DI T rdist(const T (&X)[LEN], const T (&Y)[LEN])
  */
 template <typename T>
 DI T clip(T val, T lb, T ub)
-{
-  return min(max(val, lb), ub);
-}
+{ return min(max(val, lb), ub); }
 
 template <typename T>
 DI T repulsive_coeff(T dist_squared, T gamma, UMAPParams params)
@@ -164,21 +163,15 @@ DI T attractive_coeff(T dist_squared, UMAPParams params)
 
 template <typename T>
 DI T truncate_gradient(T const rounding_factor, T const x)
-{
-  return (rounding_factor + x) - rounding_factor;
-}
+{ return (rounding_factor + x) - rounding_factor; }
 
 template <typename T>
 DI T attractive_component_grad(T coeff, T diff)
-{
-  return clip<T>(coeff * diff, T(-4.0), T(4.0));
-}
+{ return clip<T>(coeff * diff, T(-4.0), T(4.0)); }
 
 template <typename T>
 DI T repulsive_component_grad(T coeff, T diff)
-{
-  return coeff > T(0.0) ? clip<T>(coeff * diff, T(-4.0), T(4.0)) : T(4.0);
-}
+{ return coeff > T(0.0) ? clip<T>(coeff * diff, T(-4.0), T(4.0)) : T(4.0); }
 
 /**
  * Warp-level all-reduce sum across all 32 lanes
@@ -263,13 +256,14 @@ CUML_KERNEL void optimize_batch_kernel_reg(T const* head_embedding,
     /**
      * Positive sample stage (attractive forces)
      */
-    nnz_t j          = head[row];
-    nnz_t k          = tail[row];
-    T const* current = head_embedding + (j * n_components);
-    T const* other   = tail_embedding + (k * n_components);
+    const std::size_t j      = static_cast<std::size_t>(head[row]);
+    const std::size_t k      = static_cast<std::size_t>(tail[row]);
+    constexpr std::size_t nc = static_cast<std::size_t>(n_components);
+    T const* current         = head_embedding + (j * nc);
+    T const* other           = tail_embedding + (k * nc);
 
-    T* cur_write = head_buffer + (j * n_components);
-    T* oth_write = tail_buffer + (k * n_components);
+    T* cur_write = head_buffer + (j * nc);
+    T* oth_write = tail_buffer + (k * nc);
 
     for (int i = 0; i < n_components; ++i) {
       current_reg[i] = current[i];
@@ -316,7 +310,7 @@ CUML_KERNEL void optimize_batch_kernel_reg(T const* head_embedding,
       gamma,
       params,
       [&](nnz_t t) -> T {
-        T const* negative_sample = tail_embedding + (t * n_components);
+        T const* negative_sample = tail_embedding + (static_cast<std::size_t>(t) * nc);
         for (int i = 0; i < n_components; ++i)
           negative_sample_reg[i] = negative_sample[i];
         return rdist<T, n_components>(current_reg, negative_sample_reg);
@@ -391,15 +385,16 @@ CUML_KERNEL void optimize_batch_kernel(T const* head_embedding,
     /**
      * Positive sample stage (attractive forces)
      */
-    nnz_t n_components = params.n_components;
+    const int n_components   = params.n_components;
+    const std::size_t n_comp = static_cast<std::size_t>(n_components);
 
-    nnz_t j          = head[row];
-    nnz_t k          = tail[row];
-    T const* current = head_embedding + (j * n_components);
-    T const* other   = tail_embedding + (k * n_components);
+    const std::size_t j = static_cast<std::size_t>(head[row]);
+    const std::size_t k = static_cast<std::size_t>(tail[row]);
+    T const* current    = head_embedding + (j * n_comp);
+    T const* other      = tail_embedding + (k * n_comp);
 
-    T* cur_write = head_buffer + (j * n_components);
-    T* oth_write = tail_buffer + (k * n_components);
+    T* cur_write = head_buffer + (j * n_comp);
+    T* oth_write = tail_buffer + (k * n_comp);
 
     // for reducing access to global memory. load values from global memory, and accumulate grads
     // onto this shared memory position instead of reading from global memory every time.
@@ -469,7 +464,7 @@ CUML_KERNEL void optimize_batch_kernel(T const* head_embedding,
       gamma,
       params,
       [&](nnz_t t) -> T {
-        negative_sample = tail_embedding + (t * n_components);
+        negative_sample = tail_embedding + (static_cast<std::size_t>(t) * n_comp);
         if constexpr (use_shared_mem) {
           return rdist<T>(current_buffer, negative_sample, n_components);
         } else {
@@ -559,9 +554,11 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_thread(T const* head_embe
 
     T current_reg[N_COMPONENTS], other_reg[N_COMPONENTS], original[N_COMPONENTS];
 
+    constexpr std::size_t n_comp          = static_cast<std::size_t>(N_COMPONENTS);
+    const std::size_t vertex_offset_elems = static_cast<std::size_t>(vertex) * n_comp;
 #pragma unroll
     for (int d = 0; d < N_COMPONENTS; d++) {
-      current_reg[d] = head_embedding[vertex * N_COMPONENTS + d];
+      current_reg[d] = head_embedding[vertex_offset_elems + d];
       original[d]    = current_reg[d];
     }
 
@@ -573,12 +570,13 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_thread(T const* head_embe
       auto _epochs_per_sample         = epochs_per_sample[e];
       auto epochs_per_negative_sample = _epochs_per_sample * nsr_inv;
 
-      int k          = tail[e];
-      T* other_write = tail_buffer + (k * N_COMPONENTS);
+      int k                            = tail[e];
+      const std::size_t k_offset_elems = static_cast<std::size_t>(k) * n_comp;
+      T* other_write                   = tail_buffer + k_offset_elems;
 
 #pragma unroll
       for (int d = 0; d < N_COMPONENTS; d++) {
-        other_reg[d] = tail_embedding[k * N_COMPONENTS + d];
+        other_reg[d] = tail_embedding[k_offset_elems + d];
       }
 
       auto dist_squared          = rdist<T, N_COMPONENTS>(current_reg, other_reg);
@@ -611,7 +609,7 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_thread(T const* head_embe
         gamma,
         params,
         [&](nnz_t t) -> T {
-          T const* negative_sample = tail_embedding + (t * N_COMPONENTS);
+          T const* negative_sample = tail_embedding + (static_cast<std::size_t>(t) * n_comp);
 #pragma unroll
           for (int d = 0; d < N_COMPONENTS; d++) {
             // reuse other_reg for the negative sample
@@ -635,7 +633,7 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_thread(T const* head_embe
 #pragma unroll
     for (int d = 0; d < N_COMPONENTS; d++) {
       T delta = current_reg[d] - original[d];
-      if (delta != T(0)) { raft::myAtomicAdd(&head_buffer[vertex * N_COMPONENTS + d], delta); }
+      if (delta != T(0)) { raft::myAtomicAdd(&head_buffer[vertex_offset_elems + d], delta); }
     }
     if (head_flags != nullptr) { set_vertex_modified(head_flags, vertex); }
 
@@ -698,10 +696,12 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_warp(T const* head_embedd
 
     T current_reg[CPL], original_reg[CPL];
 
+    const std::size_t n_comp              = static_cast<std::size_t>(n_components);
+    const std::size_t vertex_offset_elems = static_cast<std::size_t>(vertex) * n_comp;
 #pragma unroll
     for (int i = 0; i < CPL; i++) {
       int d           = lane_id + i * 32;
-      T val           = (d < n_components) ? head_embedding[vertex * n_components + d] : T(0);
+      T val           = (d < n_components) ? head_embedding[vertex_offset_elems + d] : T(0);
       current_reg[i]  = val;
       original_reg[i] = val;
     }
@@ -713,15 +713,16 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_warp(T const* head_embedd
       auto _epochs_per_sample         = epochs_per_sample[e];
       auto epochs_per_negative_sample = _epochs_per_sample * nsr_inv;
 
-      int k          = tail[e];
-      T* other_write = tail_buffer + (k * n_components);
+      int k                            = tail[e];
+      const std::size_t k_offset_elems = static_cast<std::size_t>(k) * n_comp;
+      T* other_write                   = tail_buffer + k_offset_elems;
 
       T other_reg[CPL];
       T partial_dist = T(0);
 #pragma unroll
       for (int i = 0; i < CPL; i++) {
         int d        = lane_id + i * 32;
-        other_reg[i] = (d < n_components) ? __ldg(&tail_embedding[k * n_components + d]) : T(0);
+        other_reg[i] = (d < n_components) ? __ldg(&tail_embedding[k_offset_elems + d]) : T(0);
         T diff       = current_reg[i] - other_reg[i];
         partial_dist += diff * diff;
       }
@@ -765,7 +766,9 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_warp(T const* head_embedd
 #pragma unroll
           for (int i = 0; i < CPL; i++) {
             int d        = lane_id + i * 32;
-            other_reg[i] = (d < n_components) ? __ldg(&tail_embedding[t * n_components + d]) : T(0);
+            other_reg[i] = (d < n_components)
+                             ? __ldg(&tail_embedding[static_cast<std::size_t>(t) * n_comp + d])
+                             : T(0);
             T diff       = current_reg[i] - other_reg[i];
             partial_dist += diff * diff;
           }
@@ -794,7 +797,7 @@ CUML_KERNEL void optimize_sequential_kernel_vertex_per_warp(T const* head_embedd
       int d = lane_id + i * 32;
       if (d < n_components) {
         T delta = current_reg[i] - original_reg[i];
-        if (delta != T(0)) { raft::myAtomicAdd(&head_buffer[vertex * n_components + d], delta); }
+        if (delta != T(0)) { raft::myAtomicAdd(&head_buffer[vertex_offset_elems + d], delta); }
       }
     }
     if (head_flags != nullptr && lane_id == 0) { set_vertex_modified(head_flags, vertex); }

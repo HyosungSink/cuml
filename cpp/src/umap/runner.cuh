@@ -84,9 +84,7 @@ CUML_KERNEL void init_transform(int* indices,
  * parameters.
  */
 inline void find_ab(UMAPParams* params, cudaStream_t stream)
-{
-  Optimize::find_params_ab(params, stream);
-}
+{ Optimize::find_params_ab(params, stream); }
 
 inline int get_n_epochs(UMAPParams* params, uint64_t n_rows)
 {
@@ -105,6 +103,7 @@ inline value_t get_threshold(const raft::handle_t& handle,
                              raft::sparse::COO<value_t>& in,
                              int n_epochs)
 {
+  if (in.nnz == 0) { return value_t{0}; }
   auto thrust_exec_policy = raft::resource::get_thrust_policy(handle);
 
   thrust::device_ptr<const value_t> vals_ptr = thrust::device_pointer_cast(in.vals());
@@ -117,6 +116,7 @@ inline value_t get_threshold(const raft::handle_t& handle,
 template <typename value_t>
 void trim_graph(const raft::handle_t& handle, raft::sparse::COO<value_t>& graph, int n_epochs)
 {
+  if (graph.nnz == 0) { return; }
   auto exec = raft::resource::get_thrust_policy(handle);
 
   value_t threshold = get_threshold(handle, graph, n_epochs);
@@ -146,11 +146,13 @@ void copy_device_graph_to_host(const raft::handle_t& handle,
   auto stream = raft::resource::get_cuda_stream(handle);
 
   host_graph.initialize_sparsity(device_graph.nnz);
-  raft::copy(
-    host_graph.structure_view().get_rows().data(), device_graph.rows(), device_graph.nnz, stream);
-  raft::copy(
-    host_graph.structure_view().get_cols().data(), device_graph.cols(), device_graph.nnz, stream);
-  raft::copy(host_graph.get_elements().data(), device_graph.vals(), device_graph.nnz, stream);
+  if (device_graph.nnz > 0) {
+    raft::copy(
+      host_graph.structure_view().get_rows().data(), device_graph.rows(), device_graph.nnz, stream);
+    raft::copy(
+      host_graph.structure_view().get_cols().data(), device_graph.cols(), device_graph.nnz, stream);
+    raft::copy(host_graph.get_elements().data(), device_graph.vals(), device_graph.nnz, stream);
+  }
 }
 
 template <typename value_idx, typename value_t, typename umap_inputs, typename nnz_t, int TPB_X>

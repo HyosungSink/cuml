@@ -27,6 +27,7 @@
 #include <cuda/std/tuple>
 #include <cuda/stream>
 #include <thrust/device_ptr.h>
+#include <thrust/fill.h>
 #include <thrust/iterator/constant_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
@@ -63,9 +64,14 @@ template <typename T, typename idx_t, typename nnz_t>
 void make_epochs_per_sample(
   T* weights, idx_t weights_n, nnz_t n_epochs, T* result, cudaStream_t stream)
 {
+  if (weights_n == 0) { return; }
   thrust::device_ptr<T> d_weights = thrust::device_pointer_cast(weights);
   T weights_max =
     *(thrust::max_element(thrust::cuda::par.on(stream), d_weights, d_weights + weights_n));
+  if (weights_max <= T(0)) {
+    thrust::fill(thrust::cuda::par.on(stream), result, result + weights_n, T(-1.0));
+    return;
+  }
 
   //  result = -1.0 * np.ones(
   //      weights.shape[0], dtype=np.float64
@@ -127,32 +133,52 @@ T create_rounding_factor(T max_abs, int n)
   return std::ldexp(static_cast<T>(1.0), exp);
 }
 
-template <typename T, typename nnz_t>
-T create_gradient_rounding_factor(
-  const int* head, nnz_t nnz, int n_samples, T alpha, cuda::stream_ref stream)
-{
-  rmm::device_uvector<T> buffer(n_samples, stream);
-  // calculate the maximum number of edges connected to 1 vertex.
-  thrust::reduce_by_key(rmm::exec_policy(stream),
-                        head,
-                        head + nnz,
-                        thrust::make_constant_iterator(1u),
-                        thrust::make_discard_iterator(),
-                        buffer.data());
-  auto ptr         = thrust::device_pointer_cast(buffer.data());
-  uint32_t n_edges = *(thrust::max_element(rmm::exec_policy(stream), ptr, ptr + buffer.size()));
-  T max_abs        = T(n_edges) * T(4.0) * std::abs(alpha);
-  return create_rounding_factor(max_abs, n_edges);
-}
-
 template <typename nnz_t>
 CUML_KERNEL void compute_degrees_kernel(const int* rows, nnz_t nnz, int* degrees)
 {
-  nnz_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  nnz_t i = static_cast<nnz_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < nnz) {
     int row = rows[i];
     atomicAdd(&degrees[row], 1);
   }
+}
+
+template <typename T, typename nnz_t>
+T create_gradient_rounding_factor(
+  const int* head, nnz_t nnz, int n_samples, T alpha, cuda::stream_ref stream)
+{
+  if (nnz == 0 || n_samples <= 0) { return create_rounding_factor(T(0), 0); }
+  uint32_t n_edges = 0;
+  if (thrust::is_sorted(rmm::exec_policy(stream), head, head + nnz)) {
+    rmm::device_uvector<uint32_t> buffer(n_samples, stream);
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(buffer.data(), 0, sizeof(uint32_t) * buffer.size(), stream.get()));
+    // calculate the maximum number of edges connected to 1 vertex.
+    auto end = thrust::reduce_by_key(rmm::exec_policy(stream),
+                                     head,
+                                     head + nnz,
+                                     thrust::make_constant_iterator(1u),
+                                     thrust::make_discard_iterator(),
+                                     buffer.data());
+    if (end.second > buffer.data()) {
+      auto ptr = thrust::device_pointer_cast(buffer.data());
+      n_edges =
+        *(thrust::max_element(rmm::exec_policy(stream), ptr, ptr + (end.second - buffer.data())));
+    }
+  } else {
+    rmm::device_uvector<int> degrees(n_samples, stream);
+    RAFT_CUDA_TRY(cudaMemsetAsync(degrees.data(), 0, sizeof(int) * degrees.size(), stream.get()));
+    constexpr int tpb = 256;
+    dim3 grid(raft::ceildiv(nnz, static_cast<nnz_t>(tpb)), 1, 1);
+    dim3 blk(tpb, 1, 1);
+    compute_degrees_kernel<nnz_t><<<grid, blk, 0, stream.get()>>>(head, nnz, degrees.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    auto ptr = thrust::device_pointer_cast(degrees.data());
+    n_edges  = static_cast<uint32_t>(
+      *(thrust::max_element(rmm::exec_policy(stream), ptr, ptr + degrees.size())));
+  }
+  T max_abs = T(n_edges) * T(4.0) * std::abs(alpha);
+  return create_rounding_factor(max_abs, static_cast<int>(n_edges));
 }
 
 CUML_KERNEL void check_threshold_kernel(const int* degrees,
@@ -210,6 +236,7 @@ void optimize_layout(T* head_embedding,
                      int n_epochs,
                      cudaStream_t stream)
 {
+  if (nnz == 0 || n_epochs <= 0) { return; }
   // Are we doing a fit or a transform?
   bool move_other = head_embedding == tail_embedding;
   T alpha         = params->initial_alpha;
@@ -326,8 +353,8 @@ void optimize_layout(T* head_embedding,
   uint32_t* d_head_flags = nullptr;
   uint32_t* d_tail_flags = nullptr;
   if (params->deterministic) {
-    nnz_t n_components = params->n_components;
-    head_buffer.resize(head_n * n_components, stream_view);
+    const std::size_t n_components = static_cast<std::size_t>(params->n_components);
+    head_buffer.resize(ML::checked_mul<std::size_t>(head_n, n_components), stream_view);
     RAFT_CUDA_TRY(
       cudaMemsetAsync(head_buffer.data(), '\0', sizeof(T) * head_buffer.size(), stream));
 
@@ -339,7 +366,7 @@ void optimize_layout(T* head_embedding,
     d_head_flags  = head_flags.data();
     // No need for tail if it's not being written.
     if (move_other) {
-      tail_buffer.resize(tail_n * n_components, stream_view);
+      tail_buffer.resize(ML::checked_mul<std::size_t>(tail_n, n_components), stream_view);
       RAFT_CUDA_TRY(
         cudaMemsetAsync(tail_buffer.data(), '\0', sizeof(T) * tail_buffer.size(), stream));
       int tail_flag_words = raft::ceildiv(tail_n, 32);
@@ -427,6 +454,7 @@ void launcher(int m,
               cudaStream_t stream)
 {
   nnz_t nnz = in->nnz;
+  if (nnz == 0 || n_epochs <= 0) { return; }
 
   rmm::device_uvector<T> epochs_per_sample(nnz, stream);
   RAFT_CUDA_TRY(cudaMemsetAsync(epochs_per_sample.data(), 0, nnz * sizeof(T), stream));

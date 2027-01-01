@@ -20,7 +20,7 @@ using namespace ML;
 
 template <typename T, typename nnz_t>
 void run(const raft::handle_t& handle,
-         int n,
+         nnz_t n,
          int d,
          raft::sparse::COO<float>* coo,
          UMAPParams* params,

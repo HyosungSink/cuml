@@ -17,6 +17,11 @@
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/exec_policy.hpp>
+
+#include <thrust/execution_policy.h>
+#include <thrust/fill.h>
+#include <thrust/logical.h>
 
 #include <cuvs/distance/distance.hpp>
 #include <datasets/digits.h>
@@ -524,6 +529,353 @@ TYPED_TEST(UMAPSmoothKnnTest, TransformDistances)
     EXPECT_FLOAT_EQ(actual.rhos[row], row == 0 ? 0.0f : 0.01f);
     EXPECT_FLOAT_EQ(actual.rhos[row], expected.rhos[row]);
     EXPECT_FLOAT_EQ(actual.sigmas[row], expected.sigmas[row]);
+  }
+}
+
+template <typename T>
+bool has_nonfinite(const T* data, std::size_t len, cudaStream_t stream)
+{
+  static_assert(std::is_floating_point<T>());
+  auto d_ptr = thrust::device_pointer_cast(data);
+  return thrust::any_of(
+    rmm::exec_policy(stream), d_ptr, d_ptr + len, [] __device__(T val) { return !isfinite(val); });
+}
+
+TEST(UMAPSpectralInitTest, FinalizeHandlesDegenerateAndNonFiniteInputs)
+{
+  raft::handle_t handle;
+  cudaStream_t stream = handle.get_stream().get();
+
+  constexpr std::size_t n_elems = 16;
+  constexpr uint64_t seed       = 42;
+  rmm::device_uvector<float> tmp_d(n_elems, stream);
+  rmm::device_uvector<float> emb_d(n_elems, stream);
+
+  // Explicit NaN hidden behind finite max, +Inf, and -Inf must all throw raft::exception.
+  for (float bad_val : {std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::infinity(),
+                        -std::numeric_limits<float>::infinity()}) {
+    std::vector<float> host(n_elems, 1.0f);
+    host[0] = 2.0f;
+    host[7] = bad_val;
+    raft::update_device(tmp_d.data(), host.data(), n_elems, stream);
+    raft::update_device(emb_d.data(), host.data(), n_elems, stream);
+    EXPECT_THROW((UMAPAlgo::InitEmbed::SpectralInit::detail::finalize_embedding<float>(
+                   handle, tmp_d.data(), emb_d.data(), n_elems, seed, stream)),
+                 raft::exception);
+  }
+
+  // All-zero input (max == 0.0f) and subnormal input (10.0f / max overflows to +Inf) must stay
+  // finite and return without throwing.
+  for (float val : {0.0f, 1e-42f, 0.5f}) {
+    std::vector<float> host(n_elems, val);
+    if (val == 0.5f) { host[3] = -0.25f; }
+    raft::update_device(tmp_d.data(), host.data(), n_elems, stream);
+    raft::update_device(emb_d.data(), host.data(), n_elems, stream);
+    EXPECT_NO_THROW((UMAPAlgo::InitEmbed::SpectralInit::detail::finalize_embedding<float>(
+      handle, tmp_d.data(), emb_d.data(), n_elems, seed, stream)));
+    EXPECT_FALSE(has_nonfinite(emb_d.data(), n_elems, stream));
+  }
+}
+
+TEST(UMAPSpectralInitTest, DegenerateGraphsReturnFiniteCoordinates)
+{
+  raft::handle_t handle;
+  cudaStream_t stream = handle.get_stream().get();
+
+  constexpr int n            = 32;
+  constexpr int n_components = 2;
+  UMAPParams params;
+  params.n_components = n_components;
+  params.n_neighbors  = 5;
+  params.random_state = 42;
+  params.init         = 1;
+
+  rmm::device_uvector<float> embedding(static_cast<std::size_t>(n) * n_components, stream);
+
+  // Empty graph
+  {
+    raft::sparse::COO<float> coo(stream, 0, n, n);
+    EXPECT_NO_THROW((UMAPAlgo::InitEmbed::run<float, uint64_t>(
+      handle, n, 2, &coo, &params, embedding.data(), stream, 1)));
+    EXPECT_FALSE(has_nonfinite(embedding.data(), embedding.size(), stream));
+  }
+
+  // Self-loops only
+  {
+    std::vector<int> rows(n), cols(n);
+    std::vector<float> vals(n, 1.0f);
+    for (int i = 0; i < n; ++i) {
+      rows[i] = i;
+      cols[i] = i;
+    }
+    raft::sparse::COO<float> coo(stream, vals.size(), n, n);
+    raft::update_device(coo.rows(), rows.data(), rows.size(), stream);
+    raft::update_device(coo.cols(), cols.data(), cols.size(), stream);
+    raft::update_device(coo.vals(), vals.data(), vals.size(), stream);
+    EXPECT_NO_THROW((UMAPAlgo::InitEmbed::run<float, uint64_t>(
+      handle, n, 2, &coo, &params, embedding.data(), stream, 1)));
+    EXPECT_FALSE(has_nonfinite(embedding.data(), embedding.size(), stream));
+  }
+
+  // Zero-weight edges
+  {
+    std::vector<int> rows, cols;
+    std::vector<float> vals;
+    for (int i = 0; i < n; ++i) {
+      rows.push_back(i);
+      cols.push_back((i + 1) % n);
+      vals.push_back(0.0f);
+      rows.push_back((i + 1) % n);
+      cols.push_back(i);
+      vals.push_back(0.0f);
+    }
+    raft::sparse::COO<float> coo(stream, vals.size(), n, n);
+    raft::update_device(coo.rows(), rows.data(), rows.size(), stream);
+    raft::update_device(coo.cols(), cols.data(), cols.size(), stream);
+    raft::update_device(coo.vals(), vals.data(), vals.size(), stream);
+    EXPECT_NO_THROW((UMAPAlgo::InitEmbed::run<float, uint64_t>(
+      handle, n, 2, &coo, &params, embedding.data(), stream, 1)));
+    EXPECT_FALSE(has_nonfinite(embedding.data(), embedding.size(), stream));
+  }
+
+  // Complete uniform-weight graph
+  {
+    std::vector<int> rows, cols;
+    std::vector<float> vals;
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        if (i != j) {
+          rows.push_back(i);
+          cols.push_back(j);
+          vals.push_back(1.0f);
+        }
+      }
+    }
+    raft::sparse::COO<float> coo(stream, vals.size(), n, n);
+    raft::update_device(coo.rows(), rows.data(), rows.size(), stream);
+    raft::update_device(coo.cols(), cols.data(), cols.size(), stream);
+    raft::update_device(coo.vals(), vals.data(), vals.size(), stream);
+    EXPECT_NO_THROW((UMAPAlgo::InitEmbed::run<float, uint64_t>(
+      handle, n, 2, &coo, &params, embedding.data(), stream, 1)));
+    EXPECT_FALSE(has_nonfinite(embedding.data(), embedding.size(), stream));
+  }
+
+  // Connected ring graph directly through SpectralInit::launcher
+  {
+    std::vector<int> rows, cols;
+    std::vector<float> vals;
+    for (int i = 0; i < n; ++i) {
+      rows.push_back(i);
+      cols.push_back((i + 1) % n);
+      vals.push_back(1.0f);
+      rows.push_back((i + 1) % n);
+      cols.push_back(i);
+      vals.push_back(1.0f);
+    }
+    raft::sparse::COO<float> coo(stream, vals.size(), n, n);
+    raft::update_device(coo.rows(), rows.data(), rows.size(), stream);
+    raft::update_device(coo.cols(), cols.data(), cols.size(), stream);
+    raft::update_device(coo.vals(), vals.data(), vals.size(), stream);
+    EXPECT_NO_THROW((UMAPAlgo::InitEmbed::SpectralInit::launcher<float, uint64_t>(
+      handle, n, 2, &coo, &params, embedding.data())));
+    EXPECT_FALSE(has_nonfinite(embedding.data(), embedding.size(), stream));
+  }
+}
+
+TEST(UMAPSpectralInitTest, EmptyGraphInitAndRefineMatchesRandomInit)
+{
+  raft::handle_t handle;
+  cudaStream_t stream = handle.get_stream().get();
+
+  constexpr int n            = 32;
+  constexpr int n_components = 2;
+  constexpr std::size_t len  = static_cast<std::size_t>(n) * n_components;
+
+  UMAPParams params;
+  params.n_components = n_components;
+  params.n_neighbors  = 5;
+  params.n_epochs     = 10;
+  params.random_state = 1234ULL;
+  params.init         = 1;
+
+  raft::sparse::COO<float> empty_coo(stream, 0, n, n);
+  rmm::device_uvector<float> actual_d(len, stream);
+  rmm::device_uvector<float> expected_d(len, stream);
+
+  EXPECT_NO_THROW(
+    ML::UMAP::init_and_refine(handle, nullptr, n, 2, &empty_coo, &params, actual_d.data()));
+  UMAPAlgo::InitEmbed::RandomInit::launcher<float, uint64_t>(
+    n, 2, &params, expected_d.data(), stream);
+
+  std::vector<float> actual_h(len);
+  std::vector<float> expected_h(len);
+  raft::update_host(actual_h.data(), actual_d.data(), len, stream);
+  raft::update_host(expected_h.data(), expected_d.data(), len, stream);
+  handle.sync_stream(stream);
+
+  for (std::size_t i = 0; i < len; ++i) {
+    ASSERT_TRUE(std::isfinite(actual_h[i]));
+    EXPECT_FLOAT_EQ(actual_h[i], expected_h[i]);
+  }
+}
+
+TEST(UMAPSpectralInitTest, BoundaryGuardsIndependentOfMemory)
+{
+  raft::handle_t handle;
+  cudaStream_t stream = handle.get_stream().get();
+
+  std::vector<int> h_rows   = {0, 1};
+  std::vector<int> h_cols   = {1, 0};
+  std::vector<float> h_vals = {1.0f, 1.0f};
+  raft::sparse::COO<float> coo(stream, h_vals.size(), 100, 100);
+  raft::update_device(coo.rows(), h_rows.data(), h_rows.size(), stream);
+  raft::update_device(coo.cols(), h_cols.data(), h_cols.size(), stream);
+  raft::update_device(coo.vals(), h_vals.data(), h_vals.size(), stream);
+
+  // SpectralInit guard fires before allocation, so boundaries can be checked on any GPU.
+  struct BoundaryCase {
+    int n;
+    int n_components;
+  };
+  constexpr BoundaryCase cases[] = {
+    {3, 2},  // n <= spectral_params.n_components (2 + 1)
+    {5, 2},  // k=3, ncv=2: violates k + 1 < ncv < n (negative eigenvector offset in Lanczos)
+    {7, 2},  // k=3, ncv=4: violates k + 1 < ncv (4 < 4 is false)
+    {50000000, 21},  // n * (n_components + 1) = 1.1B <= INT_MAX, but n * ncv (45) = 2.25B > INT_MAX
+    {100000000, 21},  // n * (n_components + 1) = 2.2B > INT_MAX
+    {50000000, 44},   // n * n_components = 2.2B > INT_MAX
+  };
+
+  for (const auto& c : cases) {
+    UMAPParams params;
+    params.n_components = c.n_components;
+    params.n_neighbors  = 2;
+    params.random_state = 42;
+    params.init         = 1;
+    coo.n_rows          = c.n;
+    coo.n_cols          = c.n;
+    EXPECT_THROW((UMAPAlgo::InitEmbed::SpectralInit::launcher<float, int>(
+                   handle, c.n, 2, &coo, &params, nullptr)),
+                 raft::exception);
+    EXPECT_THROW((UMAPAlgo::InitEmbed::SpectralInit::launcher<float, uint64_t>(
+                   handle, c.n, 2, &coo, &params, nullptr)),
+                 raft::exception);
+  }
+
+  // Verify small-n Lanczos lower-bound rejection (n = 5, n_components = 2) falls back cleanly.
+  {
+    constexpr int small_n  = 5;
+    constexpr int small_nc = 2;
+    UMAPParams params;
+    params.n_components = small_nc;
+    params.n_neighbors  = 2;
+    params.random_state = 42;
+    params.init         = 1;
+    coo.n_rows          = small_n;
+    coo.n_cols          = small_n;
+    rmm::device_uvector<float> small_emb(small_n * small_nc, stream);
+    EXPECT_NO_THROW((UMAPAlgo::InitEmbed::run<float, uint64_t>(
+      handle, small_n, 2, &coo, &params, small_emb.data(), stream, 1)));
+    EXPECT_FALSE(has_nonfinite(small_emb.data(), small_emb.size(), stream));
+  }
+}
+
+TEST(UMAPSpectralInitTest, LargeElementCountGuardAndFallback)
+{
+  std::size_t free_bytes  = 0;
+  std::size_t total_bytes = 0;
+  RAFT_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
+  constexpr std::size_t min_required_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+  if (free_bytes < min_required_bytes) {
+    GTEST_SKIP() << "Skipping large spectral init test; free GPU memory " << free_bytes
+                 << " bytes < required " << min_required_bytes << " bytes";
+  }
+
+  raft::handle_t handle;
+  cudaStream_t stream = handle.get_stream().get();
+
+  constexpr int n               = 50000000;
+  constexpr int n_components    = 44;
+  constexpr std::size_t n_elems = static_cast<std::size_t>(n) * n_components;  // > INT_MAX
+  UMAPParams params;
+  params.n_components = n_components;
+  params.n_neighbors  = 2;
+  params.random_state = 42;
+  params.init         = 1;
+  params.n_epochs     = 1;
+
+  rmm::device_uvector<float> embedding(n_elems, stream);
+
+  // Include edges on vertices near (n - 1) so indexing exceeds INT_MAX (49,999,999 * 44 > 2^31).
+  std::vector<int> h_rows   = {0, 1, n - 2, n - 1};
+  std::vector<int> h_cols   = {1, 0, n - 1, n - 2};
+  std::vector<float> h_vals = {1.0f, 1.0f, 1.0f, 1.0f};
+  raft::sparse::COO<float> coo(stream, h_vals.size(), n, n);
+  raft::update_device(coo.rows(), h_rows.data(), h_rows.size(), stream);
+  raft::update_device(coo.cols(), h_cols.data(), h_cols.size(), stream);
+  raft::update_device(coo.vals(), h_vals.data(), h_vals.size(), stream);
+
+  // Pre-fill embedding with NaN sentinel to verify elements beyond INT_MAX are written cleanly.
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  thrust::fill(rmm::exec_policy(stream), embedding.data(), embedding.data() + n_elems, nan_val);
+  EXPECT_NO_THROW((UMAPAlgo::InitEmbed::run<float, int>(
+    handle, n, 2, &coo, &params, embedding.data(), stream, 1)));
+  EXPECT_FALSE(has_nonfinite(embedding.data(), n_elems, stream));
+
+  thrust::fill(rmm::exec_policy(stream), embedding.data(), embedding.data() + n_elems, nan_val);
+  EXPECT_NO_THROW((UMAPAlgo::InitEmbed::RandomInit::launcher<float, int>(
+    n, 2, &params, embedding.data(), stream)));
+  EXPECT_FALSE(has_nonfinite(embedding.data(), n_elems, stream));
+
+  // Verify optimization past INT_MAX on parallel batch kernel (deterministic = false).
+  // Use n_epochs >= 2 because epochs_per_sample == 1.0 first schedules edges at epoch 1.
+  constexpr std::size_t tail_vertex_offset = static_cast<std::size_t>(n - 1) * n_components;
+  std::vector<float> tail_before(n_components);
+  std::vector<float> tail_after(n_components);
+  raft::update_host(
+    tail_before.data(), embedding.data() + tail_vertex_offset, n_components, stream);
+  handle.sync_stream(stream);
+
+  params.n_epochs            = 2;
+  params.deterministic       = false;
+  params.force_serial_epochs = false;
+  EXPECT_NO_THROW((UMAPAlgo::SimplSetEmbed::run<float, uint64_t, 256>(
+    n, 2, &coo, &params, embedding.data(), params.n_epochs, stream)));
+  EXPECT_FALSE(has_nonfinite(embedding.data(), n_elems, stream));
+
+  raft::update_host(tail_after.data(), embedding.data() + tail_vertex_offset, n_components, stream);
+  handle.sync_stream(stream);
+  float max_batch_delta = 0.0f;
+  for (int d = 0; d < n_components; ++d) {
+    max_batch_delta = std::max(max_batch_delta, std::fabs(tail_after[d] - tail_before[d]));
+  }
+  EXPECT_GT(max_batch_delta, 0.0f);
+
+  // Verify deterministic warp-sequential optimization + sparse_apply past INT_MAX when >= 22 GiB
+  // free after embedding allocation.
+  RAFT_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
+  constexpr std::size_t min_det_bytes = 22ULL * 1024ULL * 1024ULL * 1024ULL;
+  if (free_bytes >= min_det_bytes) {
+    UMAPAlgo::InitEmbed::RandomInit::launcher<float, int>(n, 2, &params, embedding.data(), stream);
+    raft::update_host(
+      tail_before.data(), embedding.data() + tail_vertex_offset, n_components, stream);
+    handle.sync_stream(stream);
+
+    params.deterministic       = true;
+    params.force_serial_epochs = true;
+    EXPECT_NO_THROW(
+      ML::UMAP::init_and_refine(handle, nullptr, n, 2, &coo, &params, embedding.data()));
+    EXPECT_FALSE(has_nonfinite(embedding.data(), n_elems, stream));
+
+    raft::update_host(
+      tail_after.data(), embedding.data() + tail_vertex_offset, n_components, stream);
+    handle.sync_stream(stream);
+    float max_det_delta = 0.0f;
+    for (int d = 0; d < n_components; ++d) {
+      max_det_delta = std::max(max_det_delta, std::fabs(tail_after[d] - tail_before[d]));
+    }
+    EXPECT_GT(max_det_delta, 0.0f);
   }
 }
 
